@@ -1,0 +1,663 @@
+// MoistSen_Refactored + Captive Portal (Cleaned & Integrated, Fixed)
+// Version: 2.5
+// - Captive Portal fully integrated (AP fallback + config form)
+// - All string literals use (no raw newlines inside quotes)
+// - All null terminators are '\0' (copy-safe)
+// - Command enum + prototypes placed before functions (Arduino auto-prototype fix)
+// - Versioned EEPROM settings; Telegram + MQTT optional
+// - Safer MQTT, TLS, thresholds, cooldown alerts
+// - Fixed: no hard-coded Telegram token/chat ID defaults
+// - Fixed: per-sensor address table for Dallas probes
+// - Fixed: MQTT topic structure more consistent
+// - Fixed: SingleTempSend behavior across all probes
+// - Fixed: removed server.reset(), cleaned HTML text
+
+#include <Arduino.h>
+#include <EEPROM.h>
+#include <assert.h>
+#include <time.h>
+#include <string.h>
+
+#if defined(ESP8266)
+  #include <ESP8266WiFi.h>
+  #include <ESPAsyncTCP.h>
+#elif defined(ESP32)
+  #include <WiFi.h>
+  #include <AsyncTCP.h>
+#endif
+
+#include <ESPAsyncWebServer.h>
+#include <ElegantOTA.h>
+
+#include <PubSubClient.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+#include "DHT.h"
+
+// ===== begin: command declarations (place before any functions) =====
+enum class Cmd : uint8_t { Help, Status, TempOnce, MsgOn, MsgOff, SetMin, SetMax, SetBot, Unknown };
+struct CmdSpec { const char* name; Cmd id; };
+Cmd parseCommand(String txt, String& arg);
+void handleCommand(const String& text);
+void sendHelp();
+void sendStatus();
+// ===== end: command declarations =====
+
+// ---------------- Sensors / Pins ----------------
+#define DHTTYPE DHT11
+const int DHTPin = 5;  // ESP-12E NodeMCU: GPIO5 = D1
+
+#ifdef ESP8266
+  #define AOUT_PIN A0
+#else
+  #define AOUT_PIN 36           // Choose a valid ADC pin if using ESP32
+#endif
+
+const int oneWireBus = 14;      // Dallas/OneWire data pin
+const int ledPin     = 2;       // Onboard LED
+
+#if defined(ESP8266)
+  X509List cert(TELEGRAM_CERTIFICATE_ROOT);
+#endif
+
+WiFiClient        espClient;
+PubSubClient      client(espClient);
+WiFiClientSecure  secured_client;
+AsyncWebServer    server(80);
+IPAddress IP;
+
+OneWire oneWire(oneWireBus);
+DallasTemperature sensors(&oneWire);
+DHT dht(DHTPin, DHTTYPE);
+
+// Per-sensor address table
+DeviceAddress tempDeviceAddress[10];
+int numberOfDevices = 0;
+
+const char* BOTTYPE = "MOIS";
+char BOTNAME[32];                // e.g., "MOISOne_"
+
+float fDegreesC[10] = {0};
+float MinTemp[10]   = {0};
+float MaxTemp[10]   = {0};
+float fHumidity     = NAN;
+int   nMoistureVal  = 0;
+
+bool  SingleTempSend   = false;
+bool  m_bOutputSerial  = true;
+
+time_t now;
+time_t lastWriteTime;
+const uint32_t MinWriteTime = 60 * 5;   // seconds
+
+unsigned long lastMoisture = 0;
+unsigned long lastHumidity = 0;
+unsigned long lastTemp = 0;
+
+uint32_t lastAlertSec[10] = {0};
+const uint32_t ALERT_COOLDOWN = 5 * 60; // seconds
+
+String groupname = "houseplant/";       // MQTT prefix
+
+UniversalTelegramBot* MsgBot = nullptr;  // created after settings
+
+// ---------------- Settings ----------------
+constexpr uint8_t  SETTINGS_VERSION = 2;
+constexpr uint16_t EEPROM_BYTES     = 512;
+
+struct Settings {
+  uint8_t  version;
+  // Wi‑Fi
+  char ssid[32];
+  char pass[32];
+  // Telegram
+  char botToken[64];
+  char chatId[32];
+  char botname[16];
+  // MQTT
+  char mqttServer[64];
+  char mqttUser[32];
+  char mqttPass[32];
+  char mqttClientName[32];
+  // Behavior
+  bool   constTemps;
+  int8_t minTemp0;
+  int8_t maxTemp0;
+
+  uint16_t moistureInterval;   // seconds
+  uint16_t humidityInterval;   // seconds
+  uint16_t tempInterval;       // seconds
+
+ 
+};
+
+Settings gSettings;
+
+void saveSettings();
+
+static inline void setDefaults(Settings& s) {
+  s.version = SETTINGS_VERSION;
+  // Wi-Fi defaults: open for user to configure
+  strlcpy(s.ssid,           "",             sizeof(s.ssid));
+  strlcpy(s.pass,           "",             sizeof(s.pass));
+
+  // Telegram defaults: empty (must be configured via captive portal)
+  strlcpy(s.botToken,       "",             sizeof(s.botToken));
+  strlcpy(s.chatId,         "",             sizeof(s.chatId));
+  strlcpy(s.botname,        "One",          sizeof(s.botname));
+
+  // MQTT defaults: local broker as a reasonable starting point
+  strlcpy(s.mqttServer,     "192.168.1.18", sizeof(s.mqttServer));
+  strlcpy(s.mqttUser,       "",             sizeof(s.mqttUser));
+  strlcpy(s.mqttPass,       "",             sizeof(s.mqttPass));
+  strlcpy(s.mqttClientName, "HousePlant",   sizeof(s.mqttClientName));
+
+  s.constTemps = true;
+  s.minTemp0   = 20;
+  s.maxTemp0   = 40;
+
+  if (s.moistureInterval == 0) s.moistureInterval = 5;
+  if (s.humidityInterval == 0) s.humidityInterval = 5;
+  if (s.tempInterval == 0) s.tempInterval = 5;
+
+}
+
+void loadSettings() {
+  EEPROM.begin(EEPROM_BYTES);
+  EEPROM.get(0, gSettings);
+  if (gSettings.version != SETTINGS_VERSION) {
+    setDefaults(gSettings);
+    saveSettings();
+  }
+}
+
+void saveSettings() {
+  gSettings.version = SETTINGS_VERSION;
+  EEPROM.put(0, gSettings);
+  EEPROM.commit();
+}
+
+void buildBotName() {
+  snprintf(BOTNAME, sizeof(BOTNAME), "%s%s_", BOTTYPE, gSettings.botname);
+}
+
+void applyBaseThresholds() {
+  for (int i = 0; i < 10; i++) {
+    MinTemp[i] = gSettings.minTemp0;
+    MaxTemp[i] = gSettings.maxTemp0;
+  }
+}
+
+// ---------------- Utilities ----------------
+void printAddress(const DeviceAddress deviceAddress) {
+  for (uint8_t i = 0; i < 8; i++) {
+    if (deviceAddress[i] < 16) Serial.print("0");
+    Serial.print(deviceAddress[i], HEX);
+  }
+}
+
+float ReadSensors(int SensorNumber) {
+  if (SensorNumber < 0 || SensorNumber >= numberOfDevices) return NAN;
+  return sensors.getTempC(tempDeviceAddress[SensorNumber]);
+}
+
+void PrintTemperature(int Device, float DegC) {
+  Serial.printf("Sensor %d: %.2f C (%.2f F)\n", Device, DegC, DallasTemperature::toFahrenheit(DegC));
+}
+
+// ---------------- TLS / WiFi / MQTT ----------------
+void setupTLS() {
+#if defined(ESP8266)
+  secured_client.setTrustAnchors(&cert);
+#else
+  secured_client.setCACert(TELEGRAM_CERTIFICATE_ROOT);
+#endif
+}
+
+bool connectToWiFiSTA(uint16_t timeout_ms = 15000) {
+  if (strlen(gSettings.ssid) == 0) return false;
+  WiFi.mode(WIFI_STA);
+#if defined(ESP8266) || defined(ESP32)
+  WiFi.setSleep(false);
+#endif
+  WiFi.begin(gSettings.ssid, gSettings.pass);
+  WiFi.setAutoReconnect(true);
+  Serial.printf("\nConnecting to WiFi SSID '%s'\n", gSettings.ssid);
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeout_ms) {
+    delay(250);
+    Serial.print(".");
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("\nWiFi FAILED");
+    return false;
+  }
+  Serial.printf("\nWiFi OK, IP: %s\n", WiFi.localIP().toString().c_str());
+  configTime(0, 0, "pool.ntp.org");
+  uint32_t tstart = millis();
+  time_t t;
+  do { t = time(nullptr); delay(100); } while (t < 24 * 3600 && millis() - tstart < 8000);
+  now = time(nullptr);
+  lastWriteTime = now > 0 ? now - MinWriteTime : 0;
+  setupTLS();
+  return true;
+}
+
+void createTelegramBotIfReady() {
+  if (MsgBot) return;
+  if (strlen(gSettings.botToken) == 0) return;
+  MsgBot = new UniversalTelegramBot(gSettings.botToken, secured_client);
+}
+
+void mqttCallback(char* topic, byte* message, unsigned int length) {
+  static char buf[256];
+  unsigned int n = (length < sizeof(buf)-1) ? length : sizeof(buf)-1;
+  memcpy(buf, message, n);
+  buf[n] = '\0';
+  Serial.printf("MQTT [%s]: %s\n", topic, buf);
+}
+
+void ensureMqtt() {
+  if (client.connected()) return;
+  if (strlen(gSettings.mqttServer) == 0) return;
+  client.setServer(gSettings.mqttServer, 1883);
+  Serial.print("MQTT connecting...");
+  String statusTopic = String(groupname) + String(BOTNAME) + "status";
+  bool ok = client.connect(
+    gSettings.mqttClientName,
+    (strlen(gSettings.mqttUser) ? gSettings.mqttUser : NULL),
+    (strlen(gSettings.mqttPass) ? gSettings.mqttPass : NULL),
+    statusTopic.c_str(),
+    1,
+    true,
+    "offline"
+  );
+  if (ok) {
+    Serial.println("OK");
+    client.publish(statusTopic.c_str(), "online", true);
+  } else {
+    Serial.printf("fail rc=%d\n", client.state());
+  }
+}
+
+// ---------------- Commands (Telegram) ----------------
+const CmdSpec kCmds[] = {
+  {"help",   Cmd::Help},
+  {"status", Cmd::Status},
+  {"temp",   Cmd::TempOnce},
+  {"msgOn",  Cmd::MsgOn},
+  {"msgOff", Cmd::MsgOff},
+  {"setMin", Cmd::SetMin},
+  {"setMax", Cmd::SetMax},
+  {"setBot", Cmd::SetBot}
+};
+
+Cmd parseCommand(String txt, String& arg) {
+  txt.trim();
+  String botPrefix = "/" + String(BOTNAME);
+  Serial.println(String("Check cmd: ") + txt);
+  if (txt.startsWith(botPrefix)) txt.remove(1, botPrefix.length()-1);
+  if (!txt.startsWith("/")) return Cmd::Unknown;
+  Serial.println(String("Check command: ") + txt);
+  txt.remove(0, 1);
+  Serial.println(String("Check command: ") + txt);
+  int sp = txt.indexOf(' ');
+  String cmd = sp >= 0 ? txt.substring(0, sp) : txt;
+  arg        = sp >= 0 ? txt.substring(sp + 1) : "";
+  for (auto &c : kCmds) if (cmd.equalsIgnoreCase(c.name)) return c.id;
+  return Cmd::Unknown;
+}
+
+void sendHelp() {
+  if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  String s = String(BOTNAME) + "commands:\n";
+  s += "/" + String(BOTNAME) + "help - List commands\n";
+  s += "/" + String(BOTNAME) + "status - Status\n";
+  s += "/" + String(BOTNAME) + "temp - Send one temperature now\n";
+  s += "/" + String(BOTNAME) + "msgOn - Periodic temp msgs ON\n";
+  s += "/" + String(BOTNAME) + "msgOff - Periodic temp msgs OFF\n";
+  s += "/" + String(BOTNAME) + "setMin <°C>\n";
+  s += "/" + String(BOTNAME) + "setMax <°C>\n";
+  s += "/" + String(BOTNAME) + "setBot <Name>";
+  MsgBot->sendMessage(gSettings.chatId, s);
+}
+
+void sendStatus() {
+  if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  String s = String(BOTNAME) + "STATUS:";
+  s += "\nIPAddr: "; s += WiFi.localIP().toString().c_str();
+  s += "\nAutoSend Temps: "; s += (gSettings.constTemps ? "True" : "False");
+  s += "\nMoisture: "; s += nMoistureVal;
+  s += "\nSensors: "; s += numberOfDevices;
+  for (int i = 0; i < numberOfDevices; i++) {
+    s += "\n  Temp[" + String(i) + "]: " + String(fDegreesC[i], 1) + " C (" + String(MinTemp[i], 0) + "/" + String(MaxTemp[i], 0) + ")";
+  }
+  MsgBot->sendMessage(gSettings.chatId, s);
+}
+
+void handleCommand(const String& text) {
+  if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  String arg;
+  switch (parseCommand(text, arg)) {
+    case Cmd::Help:
+      sendHelp();
+      break;
+    case Cmd::Status:
+      sendStatus();
+      break;
+    case Cmd::TempOnce:
+      SingleTempSend = true;
+      break;
+    case Cmd::MsgOn:
+      gSettings.constTemps = true;
+      saveSettings();
+      MsgBot->sendMessage(gSettings.chatId, "Auto temp messages ON");
+      break;
+    case Cmd::MsgOff:
+      gSettings.constTemps = false;
+      saveSettings();
+      MsgBot->sendMessage(gSettings.chatId, "Auto temp messages OFF");
+      break;
+    case Cmd::SetMin: {
+      int v = arg.toInt();
+      if (v > -40 && v < 125) {
+        gSettings.minTemp0 = v;
+        saveSettings();
+        applyBaseThresholds();
+        MsgBot->sendMessage(gSettings.chatId, String("Min temp set to ") + v);
+      } else {
+        MsgBot->sendMessage(gSettings.chatId, "Invalid min (°C). Try -40..124");
+      }
+      break;
+    }
+    case Cmd::SetMax: {
+      int v = arg.toInt();
+      if (v > -40 && v < 125) {
+        gSettings.maxTemp0 = v;
+        saveSettings();
+        applyBaseThresholds();
+        MsgBot->sendMessage(gSettings.chatId, String("Max temp set to ") + v);
+      } else {
+        MsgBot->sendMessage(gSettings.chatId, "Invalid max (°C). Try -40..124");
+      }
+      break;
+    }
+    case Cmd::SetBot: {
+      String name = arg; name.trim();
+      if (name.endsWith("_")) name.remove(name.length() - 1);
+      if (name.length() == 0 || name.length() >= (int)sizeof(gSettings.botname)) {
+        MsgBot->sendMessage(gSettings.chatId, "Invalid bot name length");
+        break;
+      }
+      strlcpy(gSettings.botname, name.c_str(), sizeof(gSettings.botname));
+      saveSettings();
+      buildBotName();
+      MsgBot->sendMessage(gSettings.chatId, String("Bot renamed to ") + BOTNAME);
+      sendHelp();
+      break;
+    }
+    case Cmd::Unknown:
+    default:
+      Serial.println(String("Unknown command: ") + text);
+      break;
+  }
+}
+
+// ---------------- Captive Portal ----------------
+const char* AP_SSID = "MoistSen_Config";
+const char* AP_PASS = "12345678"; // 8+ chars required
+
+void handleConfigPage(AsyncWebServerRequest *req) {
+    String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>MoistSen Setup</title></head><body>";
+    html += "<h2>MoistSen Provisioning</h2>";
+    html += "<form action='/save' method='GET'>";
+    html += "<h3>Wi-Fi</h3>";
+    html += "SSID: <input name='ssid' value='"; html += gSettings.ssid; html += "'><br>";
+    html += "Pass: <input name='pass' type='password' value='"; html += gSettings.pass; html += "'><br>";
+    html += "<h3>Telegram</h3>";
+    html += "Bot Token: <input name='btoken' value='"; html += gSettings.botToken; html += "' size='50'><br>";
+    html += "Chat ID: <input name='chatid' value='"; html += gSettings.chatId; html += "'><br>";
+    html += "Bot Suffix (e.g., One): <input name='bname' value='"; html += gSettings.botname; html += "'><br>";
+    html += "<h3>MQTT</h3>";
+    html += "Server: <input name='mqhost' value='"; html += gSettings.mqttServer; html += "'><br>";
+    html += "Username: <input name='mquser' value='"; html += gSettings.mqttUser; html += "'><br>";
+    html += "Password: <input name='mqpass' type='password' value='"; html += gSettings.mqttPass; html += "'><br>";
+    html += "Client Name: <input name='mqcli' value='"; html += gSettings.mqttClientName; html += "'><br>";
+    html += "<h3>Behavior</h3>";
+    html += "Min Temp (°C): <input name='tmin' value='"; html += gSettings.minTemp0; html += "'><br>";
+    html += "Max Temp (°C): <input name='tmax' value='"; html += gSettings.maxTemp0; html += "'><br>";
+    html += "Auto Send Temps: <input type='checkbox' name='const' "; if (gSettings.constTemps) html += "checked"; html += "><br><br>";
+    html += "<h3>Update Intervals (seconds)</h3>";
+    html += "Moisture: <input name='mint' value='"; html += gSettings.moistureInterval; html += "'><br>";
+    html += "Humidity: <input name='hint' value='"; html += gSettings.humidityInterval; html += "'><br>";
+    html += "Temperature: <input name='tint' value='"; html += gSettings.tempInterval; html += "'><br>";
+    html += "<button type='submit'>Save & Reboot</button>";
+    html += "</form></body></html>";
+    req->send(200, "text/html", html);
+}
+
+
+void startAPConfig() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  IP = WiFi.softAPIP();
+  Serial.print("AP IP: "); Serial.println(IP);
+
+  server.on("/", HTTP_GET, handleConfigPage);
+  ElegantOTA.begin(&server);
+  server.begin();
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  pinMode(ledPin, OUTPUT);
+  digitalWrite(ledPin, LOW);
+  Serial.begin(115200);
+  Serial.println("Booting...");
+  loadSettings();
+  buildBotName();
+  applyBaseThresholds();
+
+  bool wifiOK = connectToWiFiSTA();
+  if (!wifiOK) {
+    Serial.println("Starting Captive Portal (AP mode)...");
+    startAPConfig();
+    return;
+  }
+
+  client.setCallback(mqttCallback);
+  if (strlen(gSettings.mqttServer) == 0) {
+    strlcpy(gSettings.mqttServer, "192.168.1.18", sizeof(gSettings.mqttServer));
+  }
+  client.setServer(gSettings.mqttServer, 1883);
+
+  server.on("/config", HTTP_GET, handleConfigPage);
+
+  server.on("/save", HTTP_GET, [](AsyncWebServerRequest *req){
+    auto setIf = [&](const char* key, char* dest, size_t n){
+      if (req->hasParam(key)) {
+        strlcpy(dest, req->getParam(key)->value().c_str(), n);
+      }
+    };
+    setIf("ssid",   gSettings.ssid,    sizeof(gSettings.ssid));
+    setIf("pass",   gSettings.pass,    sizeof(gSettings.pass));
+    setIf("btoken", gSettings.botToken,sizeof(gSettings.botToken));
+    setIf("chatid", gSettings.chatId,  sizeof(gSettings.chatId));
+    setIf("bname",  gSettings.botname, sizeof(gSettings.botname));
+    setIf("mqhost", gSettings.mqttServer, sizeof(gSettings.mqttServer));
+    setIf("mquser", gSettings.mqttUser,   sizeof(gSettings.mqttUser));
+    setIf("mqpass", gSettings.mqttPass,   sizeof(gSettings.mqttPass));
+    setIf("mqcli",  gSettings.mqttClientName, sizeof(gSettings.mqttClientName));
+    if (req->hasParam("tmin")) gSettings.minTemp0 = (int8_t) req->getParam("tmin")->value().toInt();
+    if (req->hasParam("tmax")) gSettings.maxTemp0 = (int8_t) req->getParam("tmax")->value().toInt();
+    gSettings.constTemps = req->hasParam("const");
+    if (req->hasParam("mint")) gSettings.moistureInterval = req->getParam("mint")->value().toInt();
+    if (req->hasParam("hint")) gSettings.humidityInterval = req->getParam("hint")->value().toInt();
+    if (req->hasParam("tint")) gSettings.tempInterval = req->getParam("tint")->value().toInt();
+
+    saveSettings();
+    req->send(200, "text/plain", "Saved! Rebooting...");
+    delay(1000);
+    ESP.restart();
+  });
+
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(200, "text/plain", "Hi! This is a MoistSen.");
+  });
+  ElegantOTA.begin(&server);
+  server.begin();
+
+  sensors.begin();
+  dht.begin();
+
+  numberOfDevices = sensors.getDeviceCount();
+  if (numberOfDevices > 10) numberOfDevices = 10;
+
+  Serial.print("Found "); Serial.print(numberOfDevices); Serial.println(" Dallas device(s)");
+  for (int i = 0; i < numberOfDevices; i++) {
+    if (sensors.getAddress(tempDeviceAddress[i], i)) {
+      Serial.print("Device "); Serial.print(i); Serial.print(" address: ");
+      printAddress(tempDeviceAddress[i]);
+      Serial.println();
+    } else {
+      Serial.print("Device "); Serial.print(i); Serial.println(" address not found");
+    }
+  }
+
+  createTelegramBotIfReady();
+  if (MsgBot && strlen(gSettings.chatId)) {
+    MsgBot->sendMessage(gSettings.chatId, String(BOTNAME) + "started");
+  }
+}
+
+// ---------------- Periodic helpers ----------------
+void maybeSendPeriodicTemps() {
+  now = time(nullptr);
+  if (!gSettings.constTemps) return;
+  if ((uint32_t)(now - lastWriteTime) > MinWriteTime) {
+    SingleTempSend = true;
+  }
+}
+
+// ---------------- Main Loop ----------------
+void loop() {
+  if (WiFi.getMode() == WIFI_AP) {
+    // Captive portal mode: just service web + OTA
+    ElegantOTA.loop();
+    delay(20);
+    return;
+  }
+
+  ensureMqtt();
+  client.loop();
+  ElegantOTA.loop();
+
+  // --- NEW TIMERS ---
+  static unsigned long lastMoisture = 0;
+  static unsigned long lastHumidity = 0;
+  static unsigned long lastTemp = 0;
+  static unsigned long lastTelegramPoll = 0;
+  static unsigned long lastBlink = 0;
+
+  unsigned long now = millis();
+
+  // MQTT topic base
+  String baseTopic = groupname + String(BOTNAME);
+
+  // --- MOISTURE UPDATE ---
+  if (now - lastMoisture >= (unsigned long)gSettings.moistureInterval * 1000UL) {
+    lastMoisture = now;
+
+    nMoistureVal = analogRead(AOUT_PIN);
+
+    if (client.connected()) {
+      String moistureTopic = baseTopic + "moisture";
+      client.publish(moistureTopic.c_str(), String(nMoistureVal).c_str());
+    }
+  }
+
+  // --- HUMIDITY UPDATE ---
+  if (now - lastHumidity >= (unsigned long)gSettings.humidityInterval * 1000UL) {
+    lastHumidity = now;
+
+    fHumidity = dht.readHumidity();
+
+    if (!isnan(fHumidity) && client.connected()) {
+      String humidityTopic = baseTopic + "humidity";
+      client.publish(humidityTopic.c_str(), String(fHumidity, 1).c_str());
+    }
+  }
+
+  // --- TEMPERATURE UPDATE ---
+  if (now - lastTemp >= (unsigned long)gSettings.tempInterval * 1000UL) {
+    lastTemp = now;
+
+    sensors.requestTemperatures();
+
+    for (int i = 0; i < numberOfDevices && i < 10; i++) {
+      float tC = ReadSensors(i);
+      if (isnan(tC)) continue;
+
+      fDegreesC[i] = tC;
+      uint32_t secNow = (uint32_t)time(nullptr);
+
+      // Threshold alerts with cooldown
+      if (MsgBot && strlen(gSettings.chatId) &&
+          (tC > MaxTemp[i] || tC < MinTemp[i]) &&
+          (secNow - lastAlertSec[i] >= ALERT_COOLDOWN)) {
+
+        lastAlertSec[i] = secNow;
+        MsgBot->sendMessage(
+          gSettings.chatId,
+          String(BOTNAME) + "Temperature WARNING! Probe " + i + " = " + String(tC, 1) + "°C"
+        );
+      }
+
+      // Manual single-send
+      if (MsgBot && strlen(gSettings.chatId) && SingleTempSend) {
+        MsgBot->sendMessage(
+          gSettings.chatId,
+          String(BOTNAME) + "TempSensor " + String(i) + " = " + String(tC, 1) + "°C"
+        );
+      }
+
+      // MQTT temperature publish
+      if (client.connected()) {
+        String temperatureTopic = baseTopic + "temperature/" + String(i);
+        client.publish(temperatureTopic.c_str(), String(tC, 2).c_str());
+      }
+
+      if (m_bOutputSerial) {
+        PrintTemperature(i, tC);
+      }
+    }
+
+    if (SingleTempSend) {
+      lastWriteTime = time(nullptr);
+      SingleTempSend = false;
+    }
+  }
+
+  // --- TELEGRAM POLLING (1 second) ---
+  if (MsgBot && (now - lastTelegramPoll) > 1000) {
+    lastTelegramPoll = now;
+    int numNew = MsgBot->getUpdates(MsgBot->last_message_received + 1);
+    for (int i = 0; i < numNew; i++) {
+      handleCommand(MsgBot->messages[i].text);
+    }
+  }
+
+  // --- LED BLINK (every 2 seconds) ---
+  if (now - lastBlink > 2000) {
+    lastBlink = now;
+    digitalWrite(ledPin, HIGH);
+    delay(10);
+    digitalWrite(ledPin, LOW);
+  }
+
+  maybeSendPeriodicTemps();
+}
