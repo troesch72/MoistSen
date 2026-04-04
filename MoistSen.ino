@@ -135,6 +135,22 @@ Settings gSettings;
 
 void saveSettings();
 
+static String htmlEscape(const String& value) {
+  String escaped;
+  escaped.reserve(value.length() + 8);
+  for (size_t i = 0; i < value.length(); i++) {
+    switch (value[i]) {
+      case '&': escaped += F("&amp;");  break;
+      case '<': escaped += F("&lt;");   break;
+      case '>': escaped += F("&gt;");   break;
+      case '"': escaped += F("&quot;"); break;
+      case '\'': escaped += F("&#39;"); break;
+      default: escaped += value[i];     break;
+    }
+  }
+  return escaped;
+}
+
 static inline void setDefaults(Settings& s) {
   s.version = SETTINGS_VERSION;
   // Wi-Fi defaults: open for user to configure
@@ -258,8 +274,12 @@ void mqttCallback(char* topic, byte* message, unsigned int length) {
 }
 
 void ensureMqtt() {
+  static unsigned long lastAttempt = 0;
   if (client.connected()) return;
   if (strlen(gSettings.mqttServer) == 0) return;
+  unsigned long nowMs = millis();
+  if (nowMs - lastAttempt < 5000UL) return;
+  lastAttempt = nowMs;
   client.setServer(gSettings.mqttServer, 1883);
   Serial.print("MQTT connecting...");
   String statusTopic = String(groupname) + String(BOTNAME) + "status";
@@ -437,6 +457,24 @@ void handleConfigPage(AsyncWebServerRequest *req) {
 }
 
 void handleStatusPage(AsyncWebServerRequest *req) {
+  String botName = htmlEscape(String(BOTNAME));
+  String ssid = htmlEscape(strlen(gSettings.ssid) ? String(gSettings.ssid) : String("(not configured)"));
+  String ipAddress = WiFi.localIP().toString();
+  bool mqttConnected = client.connected();
+  int moistureValue = nMoistureVal;
+  float humidityValue = fHumidity;
+  int probeCount = numberOfDevices;
+  if (probeCount < 0) probeCount = 0;
+  if (probeCount > 10) probeCount = 10;
+  float probeTemps[10];
+  float probeMins[10];
+  float probeMaxes[10];
+  for (int i = 0; i < probeCount; i++) {
+    probeTemps[i] = fDegreesC[i];
+    probeMins[i] = MinTemp[i];
+    probeMaxes[i] = MaxTemp[i];
+  }
+
   AsyncResponseStream *response = req->beginResponseStream("text/html; charset=utf-8");
   response->print(F("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"));
   response->print(F("<meta http-equiv='refresh' content='10'>"));
@@ -454,47 +492,52 @@ void handleStatusPage(AsyncWebServerRequest *req) {
 
   response->print(F("<div class='card'><h2>Device</h2>"));
   response->print(F("<p><strong>Bot:</strong> "));
-  response->print(BOTNAME);
+  response->print(botName);
   response->print(F("</p>"));
   response->print(F("<p><strong>Wi-Fi SSID:</strong> "));
-  response->print(strlen(gSettings.ssid) ? gSettings.ssid : "(not configured)");
+  response->print(ssid);
   response->print(F("</p>"));
   response->print(F("<p><strong>IP Address:</strong> "));
-  response->print(WiFi.localIP().toString());
+  response->print(ipAddress);
   response->print(F("</p>"));
   response->print(F("<p><strong>MQTT:</strong> "));
-  response->print(client.connected() ? "Connected" : "Disconnected");
+  response->print(mqttConnected ? "Connected" : "Disconnected");
   response->print(F("</p>"));
   response->print(F("<p><a href='/config'>Configuration</a><a href='/update'>OTA Update</a></p>"));
   response->print(F("</div>"));
 
   response->print(F("<div class='card'><h2>Moisture</h2><div class='reading'>"));
-  response->print(nMoistureVal);
+  response->print(moistureValue);
   response->print(F("</div></div>"));
 
   response->print(F("<div class='card'><h2>Humidity</h2><div class='reading'>"));
-  if (isnan(fHumidity)) {
+  if (isnan(humidityValue)) {
     response->print(F("Waiting for reading"));
   } else {
-    response->print(String(fHumidity, 1));
+    response->print(String(humidityValue, 1));
     response->print(F("%"));
   }
   response->print(F("</div></div>"));
 
   response->print(F("<div class='card'><h2>Temperature Probes</h2>"));
-  if (numberOfDevices <= 0) {
+  if (probeCount <= 0) {
     response->print(F("<p class='muted'>No Dallas temperature probes detected.</p>"));
   } else {
     response->print(F("<table><tr><th>Probe</th><th>Temperature</th><th>Range</th></tr>"));
-    for (int i = 0; i < numberOfDevices && i < 10; i++) {
+    for (int i = 0; i < probeCount; i++) {
       response->print(F("<tr><td>"));
       response->print(i);
       response->print(F("</td><td>"));
-      response->print(String(fDegreesC[i], 1));
-      response->print(F(" C</td><td>"));
-      response->print(String(MinTemp[i], 0));
+      if (isnan(probeTemps[i])) {
+        response->print(F("<span class='muted'>Waiting for reading</span>"));
+      } else {
+        response->print(String(probeTemps[i], 1));
+        response->print(F(" C"));
+      }
+      response->print(F("</td><td>"));
+      response->print(String(probeMins[i], 0));
       response->print(F(" to "));
-      response->print(String(MaxTemp[i], 0));
+      response->print(String(probeMaxes[i], 0));
       response->print(F(" C</td></tr>"));
     }
     response->print(F("</table>"));
@@ -535,6 +578,8 @@ void setup() {
   }
 
   client.setCallback(mqttCallback);
+  espClient.setTimeout(1000);
+  secured_client.setTimeout(1000);
   if (strlen(gSettings.mqttServer) == 0) {
     strlcpy(gSettings.mqttServer, "192.168.1.18", sizeof(gSettings.mqttServer));
   }
@@ -718,13 +763,15 @@ void loop() {
     }
   }
 
-  // --- TELEGRAM POLLING (1 second) ---
-  if (MsgBot && (now - lastTelegramPoll) > 1000) {
+  // --- TELEGRAM POLLING (every 5 seconds) ---
+  if (MsgBot && (now - lastTelegramPoll) > 5000) {
+    yield();
     lastTelegramPoll = now;
     int numNew = MsgBot->getUpdates(MsgBot->last_message_received + 1);
     for (int i = 0; i < numNew; i++) {
       handleCommand(MsgBot->messages[i].text);
     }
+    yield();
   }
 
   // --- LED BLINK (every 2 seconds) ---
