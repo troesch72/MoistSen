@@ -45,6 +45,8 @@ Cmd parseCommand(String txt, String& arg);
 void handleCommand(const String& text);
 void sendHelp();
 void sendStatus();
+void sendHelpCompact();
+void sendStatusCompact();
 // ===== end: command declarations =====
 
 // ---------------- Sensors / Pins ----------------
@@ -97,7 +99,7 @@ const uint32_t MinWriteTime = 60 * 5;   // seconds
 uint32_t lastAlertSec[10] = {0};
 const uint32_t ALERT_COOLDOWN = 5 * 60; // seconds
 
-String groupname = "houseplant/";       // MQTT prefix
+const char groupname[] = "houseplant/"; // MQTT prefix
 
 UniversalTelegramBot* MsgBot = nullptr;  // created after settings
 
@@ -135,20 +137,19 @@ Settings gSettings;
 
 void saveSettings();
 
-static String htmlEscape(const String& value) {
-  String escaped;
-  escaped.reserve(value.length() + 8);
-  for (size_t i = 0; i < value.length(); i++) {
-    switch (value[i]) {
-      case '&': escaped += F("&amp;");  break;
-      case '<': escaped += F("&lt;");   break;
-      case '>': escaped += F("&gt;");   break;
-      case '"': escaped += F("&quot;"); break;
-      case '\'': escaped += F("&#39;"); break;
-      default: escaped += value[i];     break;
+static void printHtmlEscaped(Print& out, const char* value) {
+  if (!value) return;
+  while (*value) {
+    switch (*value) {
+      case '&': out.print(F("&amp;"));  break;
+      case '<': out.print(F("&lt;"));   break;
+      case '>': out.print(F("&gt;"));   break;
+      case '"': out.print(F("&quot;")); break;
+      case '\'': out.print(F("&#39;")); break;
+      default: out.print(*value);       break;
     }
+    value++;
   }
-  return escaped;
 }
 
 static inline void setDefaults(Settings& s) {
@@ -282,19 +283,20 @@ void ensureMqtt() {
   lastAttempt = nowMs;
   client.setServer(gSettings.mqttServer, 1883);
   Serial.print("MQTT connecting...");
-  String statusTopic = String(groupname) + String(BOTNAME) + "status";
+  char statusTopic[96];
+  snprintf(statusTopic, sizeof(statusTopic), "%s%sstatus", groupname, BOTNAME);
   bool ok = client.connect(
     gSettings.mqttClientName,
     (strlen(gSettings.mqttUser) ? gSettings.mqttUser : NULL),
     (strlen(gSettings.mqttPass) ? gSettings.mqttPass : NULL),
-    statusTopic.c_str(),
+    statusTopic,
     1,
     true,
     "offline"
   );
   if (ok) {
     Serial.println("OK");
-    client.publish(statusTopic.c_str(), "online", true);
+    client.publish(statusTopic, "online", true);
   } else {
     Serial.printf("fail rc=%d\n", client.state());
   }
@@ -355,15 +357,48 @@ void sendStatus() {
   MsgBot->sendMessage(gSettings.chatId, s);
 }
 
+void sendHelpCompact() {
+  if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  char msg[512];
+  snprintf(
+    msg,
+    sizeof(msg),
+    "%scommands:\n/%shelp - List commands\n/%sstatus - Status\n/%stemp - Send one temperature now\n/%smsgOn - Periodic temp msgs ON\n/%smsgOff - Periodic temp msgs OFF\n/%ssetMin <C>\n/%ssetMax <C>\n/%ssetBot <Name>",
+    BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME
+  );
+  MsgBot->sendMessage(gSettings.chatId, msg);
+}
+
+void sendStatusCompact() {
+  if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  char msg[512];
+  char line[80];
+  snprintf(
+    msg,
+    sizeof(msg),
+    "%sSTATUS:\nIPAddr: %s\nAutoSend Temps: %s\nMoisture: %d\nSensors: %d",
+    BOTNAME,
+    WiFi.localIP().toString().c_str(),
+    gSettings.constTemps ? "True" : "False",
+    nMoistureVal,
+    numberOfDevices
+  );
+  for (int i = 0; i < numberOfDevices && i < 10; i++) {
+    snprintf(line, sizeof(line), "\n  Temp[%d]: %.1f C (%.0f/%.0f)", i, fDegreesC[i], MinTemp[i], MaxTemp[i]);
+    strlcat(msg, line, sizeof(msg));
+  }
+  MsgBot->sendMessage(gSettings.chatId, msg);
+}
+
 void handleCommand(const String& text) {
   if (!MsgBot || strlen(gSettings.chatId) == 0) return;
   String arg;
   switch (parseCommand(text, arg)) {
     case Cmd::Help:
-      sendHelp();
+      sendHelpCompact();
       break;
     case Cmd::Status:
-      sendStatus();
+      sendStatusCompact();
       break;
     case Cmd::TempOnce:
       SingleTempSend = true;
@@ -413,7 +448,7 @@ void handleCommand(const String& text) {
       saveSettings();
       buildBotName();
       MsgBot->sendMessage(gSettings.chatId, String("Bot renamed to ") + BOTNAME);
-      sendHelp();
+      sendHelpCompact();
       break;
     }
     case Cmd::Unknown:
@@ -457,9 +492,8 @@ void handleConfigPage(AsyncWebServerRequest *req) {
 }
 
 void handleStatusPage(AsyncWebServerRequest *req) {
-  String botName = htmlEscape(String(BOTNAME));
-  String ssid = htmlEscape(strlen(gSettings.ssid) ? String(gSettings.ssid) : String("(not configured)"));
-  String ipAddress = WiFi.localIP().toString();
+  char ipAddress[16];
+  strlcpy(ipAddress, WiFi.localIP().toString().c_str(), sizeof(ipAddress));
   bool mqttConnected = client.connected();
   int moistureValue = nMoistureVal;
   float humidityValue = fHumidity;
@@ -492,10 +526,14 @@ void handleStatusPage(AsyncWebServerRequest *req) {
 
   response->print(F("<div class='card'><h2>Device</h2>"));
   response->print(F("<p><strong>Bot:</strong> "));
-  response->print(botName);
+  printHtmlEscaped(*response, BOTNAME);
   response->print(F("</p>"));
   response->print(F("<p><strong>Wi-Fi SSID:</strong> "));
-  response->print(ssid);
+  if (strlen(gSettings.ssid)) {
+    printHtmlEscaped(*response, gSettings.ssid);
+  } else {
+    response->print(F("(not configured)"));
+  }
   response->print(F("</p>"));
   response->print(F("<p><strong>IP Address:</strong> "));
   response->print(ipAddress);
@@ -514,7 +552,7 @@ void handleStatusPage(AsyncWebServerRequest *req) {
   if (isnan(humidityValue)) {
     response->print(F("Waiting for reading"));
   } else {
-    response->print(String(humidityValue, 1));
+    response->printf("%.1f", humidityValue);
     response->print(F("%"));
   }
   response->print(F("</div></div>"));
@@ -531,14 +569,10 @@ void handleStatusPage(AsyncWebServerRequest *req) {
       if (isnan(probeTemps[i])) {
         response->print(F("<span class='muted'>Waiting for reading</span>"));
       } else {
-        response->print(String(probeTemps[i], 1));
-        response->print(F(" C"));
+        response->printf("%.1f C", probeTemps[i]);
       }
       response->print(F("</td><td>"));
-      response->print(String(probeMins[i], 0));
-      response->print(F(" to "));
-      response->print(String(probeMaxes[i], 0));
-      response->print(F(" C</td></tr>"));
+      response->printf("%.0f to %.0f C</td></tr>", probeMins[i], probeMaxes[i]);
     }
     response->print(F("</table>"));
   }
@@ -651,7 +685,9 @@ void setup() {
 
   createTelegramBotIfReady();
   if (MsgBot && strlen(gSettings.chatId)) {
-    MsgBot->sendMessage(gSettings.chatId, String(BOTNAME) + "started");
+    char startedMsg[64];
+    snprintf(startedMsg, sizeof(startedMsg), "%sstarted", BOTNAME);
+    MsgBot->sendMessage(gSettings.chatId, startedMsg);
   }
 }
 
@@ -686,8 +722,8 @@ void loop() {
 
   unsigned long now = millis();
 
-  // MQTT topic base
-  String baseTopic = groupname + String(BOTNAME);
+  char topic[96];
+  char payload[32];
 
   // --- MOISTURE UPDATE ---
   if (now - lastMoisture >= (unsigned long)gSettings.moistureInterval * 1000UL) {
@@ -696,8 +732,9 @@ void loop() {
     nMoistureVal = analogRead(AOUT_PIN);
 
     if (client.connected()) {
-      String moistureTopic = baseTopic + "moisture";
-      client.publish(moistureTopic.c_str(), String(nMoistureVal).c_str());
+      snprintf(topic, sizeof(topic), "%s%smoisture", groupname, BOTNAME);
+      snprintf(payload, sizeof(payload), "%d", nMoistureVal);
+      client.publish(topic, payload);
     }
   }
 
@@ -708,8 +745,9 @@ void loop() {
     fHumidity = dht.readHumidity();
 
     if (!isnan(fHumidity) && client.connected()) {
-      String humidityTopic = baseTopic + "humidity";
-      client.publish(humidityTopic.c_str(), String(fHumidity, 1).c_str());
+      snprintf(topic, sizeof(topic), "%s%shumidity", groupname, BOTNAME);
+      dtostrf(fHumidity, 0, 1, payload);
+      client.publish(topic, payload);
     }
   }
 
@@ -748,8 +786,9 @@ void loop() {
 
       // MQTT temperature publish
       if (client.connected()) {
-        String temperatureTopic = baseTopic + "temperature/" + String(i);
-        client.publish(temperatureTopic.c_str(), String(tC, 2).c_str());
+        snprintf(topic, sizeof(topic), "%s%stemperature/%d", groupname, BOTNAME, i);
+        dtostrf(tC, 0, 2, payload);
+        client.publish(topic, payload);
       }
 
       if (m_bOutputSerial) {
