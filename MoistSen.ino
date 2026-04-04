@@ -1,5 +1,5 @@
 // MoistSen_Refactored + Captive Portal (Cleaned & Integrated, Fixed)
-// Version: 2.5
+// Version: 2.7
 // - Captive Portal fully integrated (AP fallback + config form)
 // - All string literals use (no raw newlines inside quotes)
 // - All null terminators are '\0' (copy-safe)
@@ -47,6 +47,7 @@ void sendHelp();
 void sendStatus();
 void sendHelpCompact();
 void sendStatusCompact();
+void handleSaveSettings(AsyncWebServerRequest *req);
 // ===== end: command declarations =====
 
 // ---------------- Sensors / Pins ----------------
@@ -99,12 +100,12 @@ const uint32_t MinWriteTime = 60 * 5;   // seconds
 uint32_t lastAlertSec[10] = {0};
 const uint32_t ALERT_COOLDOWN = 5 * 60; // seconds
 
-const char groupname[] = "houseplant/"; // MQTT prefix
+const char FW_VERSION[] = "2.7";
 
 UniversalTelegramBot* MsgBot = nullptr;  // created after settings
 
 // ---------------- Settings ----------------
-constexpr uint8_t  SETTINGS_VERSION = 2;
+constexpr uint8_t  SETTINGS_VERSION = 3;
 constexpr uint16_t EEPROM_BYTES     = 512;
 
 struct Settings {
@@ -137,6 +138,12 @@ Settings gSettings;
 
 void saveSettings();
 
+static void sanitizeSettings(Settings& s) {
+  if (s.moistureInterval == 0 || s.moistureInterval > 3600) s.moistureInterval = 5;
+  if (s.humidityInterval == 0 || s.humidityInterval > 3600) s.humidityInterval = 5;
+  if (s.tempInterval == 0 || s.tempInterval > 3600) s.tempInterval = 5;
+}
+
 static void printHtmlEscaped(Print& out, const char* value) {
   if (!value) return;
   while (*value) {
@@ -149,6 +156,19 @@ static void printHtmlEscaped(Print& out, const char* value) {
       default: out.print(*value);       break;
     }
     value++;
+  }
+}
+
+static const char* mqttTopicClientName() {
+  return strlen(gSettings.mqttClientName) ? gSettings.mqttClientName : BOTNAME;
+}
+
+static void buildMqttTopic(char* dest, size_t destSize, const char* sensorGroup, const char* sensorType, int sensorIndex = -1) {
+  const char* clientName = mqttTopicClientName();
+  if (sensorIndex >= 0) {
+    snprintf(dest, destSize, "home/%s/%s/%s/%02d", clientName, sensorGroup, sensorType, sensorIndex);
+  } else {
+    snprintf(dest, destSize, "home/%s/%s/%s", clientName, sensorGroup, sensorType);
   }
 }
 
@@ -185,10 +205,13 @@ void loadSettings() {
   if (gSettings.version != SETTINGS_VERSION) {
     setDefaults(gSettings);
     saveSettings();
+  } else {
+    sanitizeSettings(gSettings);
   }
 }
 
 void saveSettings() {
+  sanitizeSettings(gSettings);
   gSettings.version = SETTINGS_VERSION;
   EEPROM.put(0, gSettings);
   EEPROM.commit();
@@ -284,7 +307,7 @@ void ensureMqtt() {
   client.setServer(gSettings.mqttServer, 1883);
   Serial.print("MQTT connecting...");
   char statusTopic[96];
-  snprintf(statusTopic, sizeof(statusTopic), "%s%sstatus", groupname, BOTNAME);
+  buildMqttTopic(statusTopic, sizeof(statusTopic), "device", "status");
   bool ok = client.connect(
     gSettings.mqttClientName,
     (strlen(gSettings.mqttUser) ? gSettings.mqttUser : NULL),
@@ -528,12 +551,18 @@ void handleStatusPage(AsyncWebServerRequest *req) {
   response->print(F("<p><strong>Bot:</strong> "));
   printHtmlEscaped(*response, BOTNAME);
   response->print(F("</p>"));
+  response->print(F("<p><strong>Version:</strong> "));
+  response->print(FW_VERSION);
+  response->print(F("</p>"));
   response->print(F("<p><strong>Wi-Fi SSID:</strong> "));
   if (strlen(gSettings.ssid)) {
     printHtmlEscaped(*response, gSettings.ssid);
   } else {
     response->print(F("(not configured)"));
   }
+  response->print(F("</p>"));
+  response->print(F("<p><strong>MQTT Client:</strong> "));
+  printHtmlEscaped(*response, mqttTopicClientName());
   response->print(F("</p>"));
   response->print(F("<p><strong>IP Address:</strong> "));
   response->print(ipAddress);
@@ -582,6 +611,49 @@ void handleStatusPage(AsyncWebServerRequest *req) {
   req->send(response);
 }
 
+void handleSaveSettings(AsyncWebServerRequest *req) {
+  auto getValue = [&](const char* key, String& out) -> bool {
+    if (req->hasParam(key, true)) {
+      out = req->getParam(key, true)->value();
+      return true;
+    }
+    if (req->hasParam(key)) {
+      out = req->getParam(key)->value();
+      return true;
+    }
+    return false;
+  };
+  auto setIf = [&](const char* key, char* dest, size_t n){
+    String v;
+    if (getValue(key, v)) {
+      strlcpy(dest, v.c_str(), n);
+    }
+  };
+
+  setIf("ssid",   gSettings.ssid,    sizeof(gSettings.ssid));
+  setIf("pass",   gSettings.pass,    sizeof(gSettings.pass));
+  setIf("btoken", gSettings.botToken,sizeof(gSettings.botToken));
+  setIf("chatid", gSettings.chatId,  sizeof(gSettings.chatId));
+  setIf("bname",  gSettings.botname, sizeof(gSettings.botname));
+  setIf("mqhost", gSettings.mqttServer, sizeof(gSettings.mqttServer));
+  setIf("mquser", gSettings.mqttUser,   sizeof(gSettings.mqttUser));
+  setIf("mqpass", gSettings.mqttPass,   sizeof(gSettings.mqttPass));
+  setIf("mqcli",  gSettings.mqttClientName, sizeof(gSettings.mqttClientName));
+
+  String v;
+  if (getValue("tmin", v)) gSettings.minTemp0 = (int8_t) v.toInt();
+  if (getValue("tmax", v)) gSettings.maxTemp0 = (int8_t) v.toInt();
+  gSettings.constTemps = req->hasParam("const", true) || req->hasParam("const");
+  if (getValue("mint", v)) gSettings.moistureInterval = v.toInt();
+  if (getValue("hint", v)) gSettings.humidityInterval = v.toInt();
+  if (getValue("tint", v)) gSettings.tempInterval = v.toInt();
+
+  saveSettings();
+  req->send(200, "text/plain", "Saved! Rebooting...");
+  delay(1000);
+  ESP.restart();
+}
+
 
 void startAPConfig() {
   WiFi.mode(WIFI_AP);
@@ -590,6 +662,8 @@ void startAPConfig() {
   Serial.print("AP IP: "); Serial.println(IP);
 
   server.on("/", HTTP_GET, handleConfigPage);
+  server.on("/config", HTTP_GET, handleConfigPage);
+  server.on("/save", HTTP_POST, handleSaveSettings);
   ElegantOTA.begin(&server);
   server.begin();
 }
@@ -620,47 +694,7 @@ void setup() {
   client.setServer(gSettings.mqttServer, 1883);
 
   server.on("/config", HTTP_GET, handleConfigPage);
-
-  server.on("/save", HTTP_POST, [](AsyncWebServerRequest *req){
-    auto getValue = [&](const char* key, String& out) -> bool {
-      if (req->hasParam(key, true)) {
-        out = req->getParam(key, true)->value();
-        return true;
-      }
-      if (req->hasParam(key)) {
-        out = req->getParam(key)->value();
-        return true;
-      }
-      return false;
-    };
-    auto setIf = [&](const char* key, char* dest, size_t n){
-      String v;
-      if (getValue(key, v)) {
-        strlcpy(dest, v.c_str(), n);
-      }
-    };
-    setIf("ssid",   gSettings.ssid,    sizeof(gSettings.ssid));
-    setIf("pass",   gSettings.pass,    sizeof(gSettings.pass));
-    setIf("btoken", gSettings.botToken,sizeof(gSettings.botToken));
-    setIf("chatid", gSettings.chatId,  sizeof(gSettings.chatId));
-    setIf("bname",  gSettings.botname, sizeof(gSettings.botname));
-    setIf("mqhost", gSettings.mqttServer, sizeof(gSettings.mqttServer));
-    setIf("mquser", gSettings.mqttUser,   sizeof(gSettings.mqttUser));
-    setIf("mqpass", gSettings.mqttPass,   sizeof(gSettings.mqttPass));
-    setIf("mqcli",  gSettings.mqttClientName, sizeof(gSettings.mqttClientName));
-    String v;
-    if (getValue("tmin", v)) gSettings.minTemp0 = (int8_t) v.toInt();
-    if (getValue("tmax", v)) gSettings.maxTemp0 = (int8_t) v.toInt();
-    gSettings.constTemps = req->hasParam("const", true) || req->hasParam("const");
-    if (getValue("mint", v)) gSettings.moistureInterval = v.toInt();
-    if (getValue("hint", v)) gSettings.humidityInterval = v.toInt();
-    if (getValue("tint", v)) gSettings.tempInterval = v.toInt();
-
-    saveSettings();
-    req->send(200, "text/plain", "Saved! Rebooting...");
-    delay(1000);
-    ESP.restart();
-  });
+  server.on("/save", HTTP_POST, handleSaveSettings);
 
   server.on("/", HTTP_GET, handleStatusPage);
   ElegantOTA.begin(&server);
@@ -732,7 +766,7 @@ void loop() {
     nMoistureVal = analogRead(AOUT_PIN);
 
     if (client.connected()) {
-      snprintf(topic, sizeof(topic), "%s%smoisture", groupname, BOTNAME);
+      buildMqttTopic(topic, sizeof(topic), "soil", "moisture");
       snprintf(payload, sizeof(payload), "%d", nMoistureVal);
       client.publish(topic, payload);
     }
@@ -745,7 +779,7 @@ void loop() {
     fHumidity = dht.readHumidity();
 
     if (!isnan(fHumidity) && client.connected()) {
-      snprintf(topic, sizeof(topic), "%s%shumidity", groupname, BOTNAME);
+      buildMqttTopic(topic, sizeof(topic), "env", "humidity");
       dtostrf(fHumidity, 0, 1, payload);
       client.publish(topic, payload);
     }
@@ -786,7 +820,7 @@ void loop() {
 
       // MQTT temperature publish
       if (client.connected()) {
-        snprintf(topic, sizeof(topic), "%s%stemperature/%d", groupname, BOTNAME, i);
+        buildMqttTopic(topic, sizeof(topic), "env", "temp", i);
         dtostrf(tC, 0, 2, payload);
         client.publish(topic, payload);
       }
