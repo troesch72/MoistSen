@@ -436,6 +436,66 @@ void handleConfigPage(AsyncWebServerRequest *req) {
     req->send(200, "text/html", html);
 }
 
+void handleStatusPage(AsyncWebServerRequest *req) {
+  String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>";
+  html += "<meta http-equiv='refresh' content='10'>";
+  html += "<title>MoistSen Status</title>";
+  html += "<style>";
+  html += "body{font-family:Arial,sans-serif;margin:20px;background:#f4f7f1;color:#1f2a1f;}";
+  html += "h1{margin-bottom:8px;}h2{margin:20px 0 8px;}";
+  html += ".card{background:#fff;border:1px solid #d8e2d0;border-radius:10px;padding:14px 16px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08);}";
+  html += ".reading{font-size:1.2rem;font-weight:bold;}.muted{color:#5f6b5f;}";
+  html += "table{width:100%;border-collapse:collapse;}th,td{text-align:left;padding:8px;border-bottom:1px solid #e5ece0;}";
+  html += "a{color:#2f6b2f;text-decoration:none;}a+a{margin-left:12px;}";
+  html += "</style></head><body>";
+  html += "<h1>MoistSen Status</h1>";
+  html += "<p class='muted'>Refreshes every 10 seconds.</p>";
+
+  html += "<div class='card'><h2>Device</h2>";
+  html += "<p><strong>Bot:</strong> "; html += BOTNAME; html += "</p>";
+  html += "<p><strong>Wi-Fi SSID:</strong> "; html += strlen(gSettings.ssid) ? String(gSettings.ssid) : String("(not configured)"); html += "</p>";
+  html += "<p><strong>IP Address:</strong> "; html += WiFi.localIP().toString(); html += "</p>";
+  html += "<p><strong>MQTT:</strong> "; html += client.connected() ? "Connected" : "Disconnected"; html += "</p>";
+  html += "<p><a href='/config'>Configuration</a><a href='/update'>OTA Update</a></p>";
+  html += "</div>";
+
+  html += "<div class='card'><h2>Moisture</h2><div class='reading'>";
+  html += String(nMoistureVal);
+  html += "</div></div>";
+
+  html += "<div class='card'><h2>Humidity</h2><div class='reading'>";
+  if (isnan(fHumidity)) {
+    html += "Waiting for reading";
+  } else {
+    html += String(fHumidity, 1);
+    html += "%";
+  }
+  html += "</div></div>";
+
+  html += "<div class='card'><h2>Temperature Probes</h2>";
+  if (numberOfDevices <= 0) {
+    html += "<p class='muted'>No Dallas temperature probes detected.</p>";
+  } else {
+    html += "<table><tr><th>Probe</th><th>Temperature</th><th>Range</th></tr>";
+    for (int i = 0; i < numberOfDevices && i < 10; i++) {
+      html += "<tr><td>";
+      html += String(i);
+      html += "</td><td>";
+      html += String(fDegreesC[i], 1);
+      html += " C</td><td>";
+      html += String(MinTemp[i], 0);
+      html += " to ";
+      html += String(MaxTemp[i], 0);
+      html += " C</td></tr>";
+    }
+    html += "</table>";
+  }
+  html += "</div>";
+
+  html += "</body></html>";
+  req->send(200, "text/html", html);
+}
+
 
 void startAPConfig() {
   WiFi.mode(WIFI_AP);
@@ -514,9 +574,7 @@ void setup() {
     ESP.restart();
   });
 
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    request->send(200, "text/plain", "Hi! This is a MoistSen.");
-  });
+  server.on("/", HTTP_GET, handleStatusPage);
   ElegantOTA.begin(&server);
   server.begin();
 
