@@ -437,63 +437,72 @@ void handleConfigPage(AsyncWebServerRequest *req) {
 }
 
 void handleStatusPage(AsyncWebServerRequest *req) {
-  String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>";
-  html += "<meta http-equiv='refresh' content='10'>";
-  html += "<title>MoistSen Status</title>";
-  html += "<style>";
-  html += "body{font-family:Arial,sans-serif;margin:20px;background:#f4f7f1;color:#1f2a1f;}";
-  html += "h1{margin-bottom:8px;}h2{margin:20px 0 8px;}";
-  html += ".card{background:#fff;border:1px solid #d8e2d0;border-radius:10px;padding:14px 16px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08);}";
-  html += ".reading{font-size:1.2rem;font-weight:bold;}.muted{color:#5f6b5f;}";
-  html += "table{width:100%;border-collapse:collapse;}th,td{text-align:left;padding:8px;border-bottom:1px solid #e5ece0;}";
-  html += "a{color:#2f6b2f;text-decoration:none;}a+a{margin-left:12px;}";
-  html += "</style></head><body>";
-  html += "<h1>MoistSen Status</h1>";
-  html += "<p class='muted'>Refreshes every 10 seconds.</p>";
+  AsyncResponseStream *response = req->beginResponseStream("text/html; charset=utf-8");
+  response->print(F("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"));
+  response->print(F("<meta http-equiv='refresh' content='10'>"));
+  response->print(F("<title>MoistSen Status</title>"));
+  response->print(F("<style>"));
+  response->print(F("body{font-family:Arial,sans-serif;margin:20px;background:#f4f7f1;color:#1f2a1f;}"));
+  response->print(F("h1{margin-bottom:8px;}h2{margin:20px 0 8px;}"));
+  response->print(F(".card{background:#fff;border:1px solid #d8e2d0;border-radius:10px;padding:14px 16px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08);}"));
+  response->print(F(".reading{font-size:1.2rem;font-weight:bold;}.muted{color:#5f6b5f;}"));
+  response->print(F("table{width:100%;border-collapse:collapse;}th,td{text-align:left;padding:8px;border-bottom:1px solid #e5ece0;}"));
+  response->print(F("a{color:#2f6b2f;text-decoration:none;}a+a{margin-left:12px;}"));
+  response->print(F("</style></head><body>"));
+  response->print(F("<h1>MoistSen Status</h1>"));
+  response->print(F("<p class='muted'>Refreshes every 10 seconds.</p>"));
 
-  html += "<div class='card'><h2>Device</h2>";
-  html += "<p><strong>Bot:</strong> "; html += BOTNAME; html += "</p>";
-  html += "<p><strong>Wi-Fi SSID:</strong> "; html += strlen(gSettings.ssid) ? String(gSettings.ssid) : String("(not configured)"); html += "</p>";
-  html += "<p><strong>IP Address:</strong> "; html += WiFi.localIP().toString(); html += "</p>";
-  html += "<p><strong>MQTT:</strong> "; html += client.connected() ? "Connected" : "Disconnected"; html += "</p>";
-  html += "<p><a href='/config'>Configuration</a><a href='/update'>OTA Update</a></p>";
-  html += "</div>";
+  response->print(F("<div class='card'><h2>Device</h2>"));
+  response->print(F("<p><strong>Bot:</strong> "));
+  response->print(BOTNAME);
+  response->print(F("</p>"));
+  response->print(F("<p><strong>Wi-Fi SSID:</strong> "));
+  response->print(strlen(gSettings.ssid) ? gSettings.ssid : "(not configured)");
+  response->print(F("</p>"));
+  response->print(F("<p><strong>IP Address:</strong> "));
+  response->print(WiFi.localIP().toString());
+  response->print(F("</p>"));
+  response->print(F("<p><strong>MQTT:</strong> "));
+  response->print(client.connected() ? "Connected" : "Disconnected");
+  response->print(F("</p>"));
+  response->print(F("<p><a href='/config'>Configuration</a><a href='/update'>OTA Update</a></p>"));
+  response->print(F("</div>"));
 
-  html += "<div class='card'><h2>Moisture</h2><div class='reading'>";
-  html += String(nMoistureVal);
-  html += "</div></div>";
+  response->print(F("<div class='card'><h2>Moisture</h2><div class='reading'>"));
+  response->print(nMoistureVal);
+  response->print(F("</div></div>"));
 
-  html += "<div class='card'><h2>Humidity</h2><div class='reading'>";
+  response->print(F("<div class='card'><h2>Humidity</h2><div class='reading'>"));
   if (isnan(fHumidity)) {
-    html += "Waiting for reading";
+    response->print(F("Waiting for reading"));
   } else {
-    html += String(fHumidity, 1);
-    html += "%";
+    response->print(String(fHumidity, 1));
+    response->print(F("%"));
   }
-  html += "</div></div>";
+  response->print(F("</div></div>"));
 
-  html += "<div class='card'><h2>Temperature Probes</h2>";
+  response->print(F("<div class='card'><h2>Temperature Probes</h2>"));
   if (numberOfDevices <= 0) {
-    html += "<p class='muted'>No Dallas temperature probes detected.</p>";
+    response->print(F("<p class='muted'>No Dallas temperature probes detected.</p>"));
   } else {
-    html += "<table><tr><th>Probe</th><th>Temperature</th><th>Range</th></tr>";
+    response->print(F("<table><tr><th>Probe</th><th>Temperature</th><th>Range</th></tr>"));
     for (int i = 0; i < numberOfDevices && i < 10; i++) {
-      html += "<tr><td>";
-      html += String(i);
-      html += "</td><td>";
-      html += String(fDegreesC[i], 1);
-      html += " C</td><td>";
-      html += String(MinTemp[i], 0);
-      html += " to ";
-      html += String(MaxTemp[i], 0);
-      html += " C</td></tr>";
+      response->print(F("<tr><td>"));
+      response->print(i);
+      response->print(F("</td><td>"));
+      response->print(String(fDegreesC[i], 1));
+      response->print(F(" C</td><td>"));
+      response->print(String(MinTemp[i], 0));
+      response->print(F(" to "));
+      response->print(String(MaxTemp[i], 0));
+      response->print(F(" C</td></tr>"));
     }
-    html += "</table>";
+    response->print(F("</table>"));
   }
-  html += "</div>";
+  response->print(F("</div>"));
 
-  html += "</body></html>";
-  req->send(200, "text/html", html);
+  response->print(F("</body></html>"));
+  req->send(response);
 }
 
 
