@@ -94,10 +94,6 @@ time_t now;
 time_t lastWriteTime;
 const uint32_t MinWriteTime = 60 * 5;   // seconds
 
-unsigned long lastMoisture = 0;
-unsigned long lastHumidity = 0;
-unsigned long lastTemp = 0;
-
 uint32_t lastAlertSec[10] = {0};
 const uint32_t ALERT_COOLDOWN = 5 * 60; // seconds
 
@@ -160,9 +156,9 @@ static inline void setDefaults(Settings& s) {
   s.minTemp0   = 20;
   s.maxTemp0   = 40;
 
-  if (s.moistureInterval == 0) s.moistureInterval = 5;
-  if (s.humidityInterval == 0) s.humidityInterval = 5;
-  if (s.tempInterval == 0) s.tempInterval = 5;
+  s.moistureInterval = 5;
+  s.humidityInterval = 5;
+  s.tempInterval = 5;
 
 }
 
@@ -408,13 +404,13 @@ void handleCommand(const String& text) {
 }
 
 // ---------------- Captive Portal ----------------
-const char* AP_SSID = "MoistSen_Config";
+const char* AP_SSID = "MoistSen-Setup";
 const char* AP_PASS = "12345678"; // 8+ chars required
 
 void handleConfigPage(AsyncWebServerRequest *req) {
     String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>MoistSen Setup</title></head><body>";
     html += "<h2>MoistSen Provisioning</h2>";
-    html += "<form action='/save' method='GET'>";
+    html += "<form action='/save' method='POST'>";
     html += "<h3>Wi-Fi</h3>";
     html += "SSID: <input name='ssid' value='"; html += gSettings.ssid; html += "'><br>";
     html += "Pass: <input name='pass' type='password' value='"; html += gSettings.pass; html += "'><br>";
@@ -477,10 +473,22 @@ void setup() {
 
   server.on("/config", HTTP_GET, handleConfigPage);
 
-  server.on("/save", HTTP_GET, [](AsyncWebServerRequest *req){
-    auto setIf = [&](const char* key, char* dest, size_t n){
+  server.on("/save", HTTP_POST, [](AsyncWebServerRequest *req){
+    auto getValue = [&](const char* key, String& out) -> bool {
+      if (req->hasParam(key, true)) {
+        out = req->getParam(key, true)->value();
+        return true;
+      }
       if (req->hasParam(key)) {
-        strlcpy(dest, req->getParam(key)->value().c_str(), n);
+        out = req->getParam(key)->value();
+        return true;
+      }
+      return false;
+    };
+    auto setIf = [&](const char* key, char* dest, size_t n){
+      String v;
+      if (getValue(key, v)) {
+        strlcpy(dest, v.c_str(), n);
       }
     };
     setIf("ssid",   gSettings.ssid,    sizeof(gSettings.ssid));
@@ -492,12 +500,13 @@ void setup() {
     setIf("mquser", gSettings.mqttUser,   sizeof(gSettings.mqttUser));
     setIf("mqpass", gSettings.mqttPass,   sizeof(gSettings.mqttPass));
     setIf("mqcli",  gSettings.mqttClientName, sizeof(gSettings.mqttClientName));
-    if (req->hasParam("tmin")) gSettings.minTemp0 = (int8_t) req->getParam("tmin")->value().toInt();
-    if (req->hasParam("tmax")) gSettings.maxTemp0 = (int8_t) req->getParam("tmax")->value().toInt();
-    gSettings.constTemps = req->hasParam("const");
-    if (req->hasParam("mint")) gSettings.moistureInterval = req->getParam("mint")->value().toInt();
-    if (req->hasParam("hint")) gSettings.humidityInterval = req->getParam("hint")->value().toInt();
-    if (req->hasParam("tint")) gSettings.tempInterval = req->getParam("tint")->value().toInt();
+    String v;
+    if (getValue("tmin", v)) gSettings.minTemp0 = (int8_t) v.toInt();
+    if (getValue("tmax", v)) gSettings.maxTemp0 = (int8_t) v.toInt();
+    gSettings.constTemps = req->hasParam("const", true) || req->hasParam("const");
+    if (getValue("mint", v)) gSettings.moistureInterval = v.toInt();
+    if (getValue("hint", v)) gSettings.humidityInterval = v.toInt();
+    if (getValue("tint", v)) gSettings.tempInterval = v.toInt();
 
     saveSettings();
     req->send(200, "text/plain", "Saved! Rebooting...");
