@@ -15,6 +15,7 @@
 #include <Arduino.h>
 #include <EEPROM.h>
 #include <assert.h>
+#include <ctype.h>
 #include <time.h>
 #include <string.h>
 
@@ -48,6 +49,7 @@ void sendStatus();
 void sendHelpCompact();
 void sendStatusCompact();
 void handleSaveSettings(AsyncWebServerRequest *req);
+void buildTelegramNamespace(char* dest, size_t destSize);
 // ===== end: command declarations =====
 
 // ---------------- Sensors / Pins ----------------
@@ -170,6 +172,26 @@ static void buildMqttTopic(char* dest, size_t destSize, const char* sensorGroup,
   } else {
     snprintf(dest, destSize, "home/%s/%s/%s", clientName, sensorGroup, sensorType);
   }
+}
+
+void buildTelegramNamespace(char* dest, size_t destSize) {
+  const char* source = mqttTopicClientName();
+  size_t j = 0;
+  if (destSize == 0) return;
+  for (size_t i = 0; source[i] != '\0' && j + 1 < destSize; i++) {
+    char ch = source[i];
+    if (isalnum((unsigned char)ch)) {
+      dest[j++] = (char)tolower((unsigned char)ch);
+    } else if (ch == '_' || ch == '-') {
+      dest[j++] = '_';
+    }
+  }
+  if (j == 0 && destSize > 1) {
+    dest[j++] = 'b';
+    dest[j++] = 'o';
+    if (j < destSize) dest[j++] = 't';
+  }
+  dest[j] = '\0';
 }
 
 static inline void setDefaults(Settings& s) {
@@ -339,17 +361,29 @@ const CmdSpec kCmds[] = {
 
 Cmd parseCommand(String txt, String& arg) {
   txt.trim();
-  String botPrefix = "/" + String(BOTNAME);
-  Serial.println(String("Check cmd: ") + txt);
-  if (txt.startsWith(botPrefix)) txt.remove(1, botPrefix.length()-1);
   if (!txt.startsWith("/")) return Cmd::Unknown;
-  Serial.println(String("Check command: ") + txt);
   txt.remove(0, 1);
-  Serial.println(String("Check command: ") + txt);
   int sp = txt.indexOf(' ');
   String cmd = sp >= 0 ? txt.substring(0, sp) : txt;
   arg        = sp >= 0 ? txt.substring(sp + 1) : "";
-  for (auto &c : kCmds) if (cmd.equalsIgnoreCase(c.name)) return c.id;
+  int at = cmd.indexOf('@');
+  if (at >= 0) cmd = cmd.substring(0, at);
+
+  char ns[32];
+  buildTelegramNamespace(ns, sizeof(ns));
+  String namespacedPrefix = String(ns) + "_";
+  if (cmd.startsWith(namespacedPrefix)) {
+    cmd = cmd.substring(namespacedPrefix.length());
+  }
+
+  if (cmd.equalsIgnoreCase("help")) return Cmd::Help;
+  if (cmd.equalsIgnoreCase("status")) return Cmd::Status;
+  if (cmd.equalsIgnoreCase("temp")) return Cmd::TempOnce;
+  if (cmd.equalsIgnoreCase("msg_on") || cmd.equalsIgnoreCase("msgOn")) return Cmd::MsgOn;
+  if (cmd.equalsIgnoreCase("msg_off") || cmd.equalsIgnoreCase("msgOff")) return Cmd::MsgOff;
+  if (cmd.equalsIgnoreCase("set_min") || cmd.equalsIgnoreCase("setMin")) return Cmd::SetMin;
+  if (cmd.equalsIgnoreCase("set_max") || cmd.equalsIgnoreCase("setMax")) return Cmd::SetMax;
+  if (cmd.equalsIgnoreCase("set_name") || cmd.equalsIgnoreCase("setBot")) return Cmd::SetBot;
   return Cmd::Unknown;
 }
 
@@ -382,25 +416,31 @@ void sendStatus() {
 
 void sendHelpCompact() {
   if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  char ns[32];
+  buildTelegramNamespace(ns, sizeof(ns));
   char msg[512];
   snprintf(
     msg,
     sizeof(msg),
-    "%scommands:\n/%shelp - List commands\n/%sstatus - Status\n/%stemp - Send one temperature now\n/%smsgOn - Periodic temp msgs ON\n/%smsgOff - Periodic temp msgs OFF\n/%ssetMin <C>\n/%ssetMax <C>\n/%ssetBot <Name>",
-    BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME, BOTNAME
+    "Commands:\n/help - List commands\n/%s_status - Status\n/%s_temp - Send one temperature now\n/%s_msg_on - Periodic temp messages ON\n/%s_msg_off - Periodic temp messages OFF\n/%s_set_min <C>\n/%s_set_max <C>\n/%s_set_name <Name>",
+    ns, ns, ns, ns, ns, ns, ns
   );
   MsgBot->sendMessage(gSettings.chatId, msg);
 }
 
 void sendStatusCompact() {
   if (!MsgBot || strlen(gSettings.chatId) == 0) return;
+  char ns[32];
+  buildTelegramNamespace(ns, sizeof(ns));
   char msg[512];
   char line[80];
   snprintf(
     msg,
     sizeof(msg),
-    "%sSTATUS:\nIPAddr: %s\nAutoSend Temps: %s\nMoisture: %d\nSensors: %d",
+    "%sSTATUS:\nMQTT Client: %s\nTelegram Cmds: /%s_help...\nIPAddr: %s\nAutoSend Temps: %s\nMoisture: %d\nSensors: %d",
     BOTNAME,
+    mqttTopicClientName(),
+    ns,
     WiFi.localIP().toString().c_str(),
     gSettings.constTemps ? "True" : "False",
     nMoistureVal,
@@ -470,7 +510,9 @@ void handleCommand(const String& text) {
       strlcpy(gSettings.botname, name.c_str(), sizeof(gSettings.botname));
       saveSettings();
       buildBotName();
-      MsgBot->sendMessage(gSettings.chatId, String("Bot renamed to ") + BOTNAME);
+      char ns[32];
+      buildTelegramNamespace(ns, sizeof(ns));
+      MsgBot->sendMessage(gSettings.chatId, String("Bot renamed to ") + BOTNAME + " Commands now use /" + ns + "_...");
       sendHelpCompact();
       break;
     }
