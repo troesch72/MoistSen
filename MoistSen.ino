@@ -1,5 +1,5 @@
 // MoistSen_Refactored + Captive Portal (Cleaned & Integrated, Fixed)
-// Version: 2.7
+// Version: 2.8
 // - Captive Portal fully integrated (AP fallback + config form)
 // - All string literals use (no raw newlines inside quotes)
 // - All null terminators are '\0' (copy-safe)
@@ -11,6 +11,40 @@
 // - Fixed: MQTT topic structure more consistent
 // - Fixed: SingleTempSend behavior across all probes
 // - Fixed: removed server.reset(), cleaned HTML text
+//
+// --- Wiring for ESP8266 ---
+// Display - ESP8266
+// 1 (SDA)  -> pin 18 / D2 / GPIO4
+// 2 (SCL)  -> pin 17 / D1 / GPIO5
+// 3 (VCC)  -> pin 30 / 3.3V
+// 4 (GND)  -> pin 29 / GND
+//
+// TempProbe - ESP8266
+// Red     -> pin 21 / 3.3V through pull-up resistor
+// Black   -> pin 22 / GND
+// Yellow  -> pin 23 / D5 / GPIO14
+//
+// Moisture Sensor - ESP8266
+// 1 (VCC)  -> 5V
+// 2 (GND)  -> GND
+// 3 (NC)   -> not connected
+// 4 (A0)   -> A0 / analog input
+//
+// DHT11 - ESP8266
+// DATA  -> D1 / GPIO5
+// VCC   -> 3.3V
+// GND   -> GND
+//
+// Notes
+// - OLED display uses I2C address 0x3C.
+// - Dallas temperature probes share the OneWire bus on D5 / GPIO14.
+// - DHT11 currently uses D1 / GPIO5, so keep that pin free for the sensor.
+// - Moisture sensor output is read on A0.
+// - Dallas probes can report spurious startup values (commonly 85C) before settling.
+//
+// Display configuration
+// - ENABLE_OLED_DISPLAY: set to 0 to build/run without an OLED attached.
+// - OLED_LAYOUT_LARGE:   set to 1 for large rotating text on small 0.91" displays.
 
 #include <Arduino.h>
 #include <EEPROM.h>
@@ -18,6 +52,9 @@
 #include <ctype.h>
 #include <time.h>
 #include <string.h>
+
+#define ENABLE_OLED_DISPLAY 1
+#define OLED_LAYOUT_LARGE 1
 
 #if defined(ESP8266)
   #include <ESP8266WiFi.h>
@@ -36,6 +73,12 @@
 
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#if ENABLE_OLED_DISPLAY
+#include <SPI.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#endif
 
 #include "DHT.h"
 
@@ -50,7 +93,16 @@ void sendHelpCompact();
 void sendStatusCompact();
 void handleSaveSettings(AsyncWebServerRequest *req);
 void buildTelegramNamespace(char* dest, size_t destSize);
+void initDisplay();
+void showDisplayMessage(const char* line1, const char* line2 = nullptr, const char* line3 = nullptr);
+void updateDisplay();
+void maintainWiFiConnection();
+bool isValidTemperatureReading(float tC);
+void updateStatusLed(unsigned long nowMs, bool wifiConnected);
 // ===== end: command declarations =====
+
+extern const char AP_SSID[];
+extern const char AP_PASS[];
 
 // ---------------- Sensors / Pins ----------------
 #define DHTTYPE DHT11
@@ -63,7 +115,14 @@ const int DHTPin = 5;  // ESP-12E NodeMCU: GPIO5 = D1
 #endif
 
 const int oneWireBus = 14;      // Dallas/OneWire data pin
-const int ledPin     = 2;       // Onboard LED
+const int ledPin     = 2;       // Onboard LED (ESP8266 boards are typically active-low)
+const unsigned long TEMP_STARTUP_SETTLE_MS = 30000UL;
+
+#if ENABLE_OLED_DISPLAY
+  #define SCREEN_WIDTH 128
+  #define SCREEN_HEIGHT 64
+  #define OLED_RESET -1
+#endif
 
 #if defined(ESP8266)
   X509List cert(TELEGRAM_CERTIFICATE_ROOT);
@@ -78,6 +137,9 @@ IPAddress IP;
 OneWire oneWire(oneWireBus);
 DallasTemperature sensors(&oneWire);
 DHT dht(DHTPin, DHTTYPE);
+#if ENABLE_OLED_DISPLAY
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+#endif
 
 // Per-sensor address table
 DeviceAddress tempDeviceAddress[10];
@@ -98,11 +160,13 @@ bool  m_bOutputSerial  = true;
 time_t now;
 time_t lastWriteTime;
 const uint32_t MinWriteTime = 60 * 5;   // seconds
+unsigned long bootMillis = 0;
 
 uint32_t lastAlertSec[10] = {0};
 const uint32_t ALERT_COOLDOWN = 5 * 60; // seconds
 
-const char FW_VERSION[] = "2.7";
+const char FW_VERSION[] = "2.8";
+bool displayReady = false;
 
 UniversalTelegramBot* MsgBot = nullptr;  // created after settings
 
@@ -206,7 +270,7 @@ static inline void setDefaults(Settings& s) {
   strlcpy(s.botname,        "One",          sizeof(s.botname));
 
   // MQTT defaults: local broker as a reasonable starting point
-  strlcpy(s.mqttServer,     "192.168.1.18", sizeof(s.mqttServer));
+  strlcpy(s.mqttServer,     "192.168.1.45", sizeof(s.mqttServer));
   strlcpy(s.mqttUser,       "",             sizeof(s.mqttUser));
   strlcpy(s.mqttPass,       "",             sizeof(s.mqttPass));
   strlcpy(s.mqttClientName, "HousePlant",   sizeof(s.mqttClientName));
@@ -239,6 +303,157 @@ void saveSettings() {
   EEPROM.commit();
 }
 
+void initDisplay() {
+#if ENABLE_OLED_DISPLAY
+  Wire.begin();
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    displayReady = false;
+    return;
+  }
+
+  displayReady = true;
+  display.clearDisplay();
+  display.display();
+#else
+  displayReady = false;
+#endif
+}
+
+void showDisplayMessage(const char* line1, const char* line2, const char* line3) {
+#if ENABLE_OLED_DISPLAY
+  if (!displayReady) return;
+
+  // Small helper for boot/setup states where a full sensor redraw is unnecessary.
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  if (line1) display.println(line1);
+  if (line2) display.println(line2);
+  if (line3) display.println(line3);
+  display.display();
+#else
+  (void)line1;
+  (void)line2;
+  (void)line3;
+#endif
+}
+
+void updateDisplay() {
+#if ENABLE_OLED_DISPLAY
+  if (!displayReady) return;
+
+  if (WiFi.getMode() == WIFI_AP) {
+    // In captive portal mode, prioritize setup information over sensor values.
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println(F("MoistSen Setup"));
+    display.println(AP_SSID);
+    display.println(WiFi.softAPIP().toString());
+    display.display();
+    return;
+  }
+
+#if OLED_LAYOUT_LARGE
+  // Rotate through a few oversized pages so the 0.91" OLED remains readable.
+  static uint8_t page = 0;
+  uint8_t tempPages = (numberOfDevices > 0) ? (uint8_t)min(numberOfDevices, 2) : 1;
+  uint8_t pageCount = 3 + tempPages;
+  page = (page + 1) % pageCount;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  if (page == 0) {
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println(client.connected() ? F("MQTT OK") : F("MQTT DOWN"));
+    display.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String(F("WiFi offline")));
+    display.print(F("Client: "));
+    display.println(mqttTopicClientName());
+  } else if (page == 1) {
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println(F("Soil"));
+    display.setTextSize(3);
+    display.setCursor(0, 18);
+    display.print(nMoistureVal);
+  } else if (page == 2) {
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println(F("Humidity"));
+    display.setTextSize(3);
+    display.setCursor(0, 18);
+    if (isnan(fHumidity)) {
+      display.print(F("--"));
+    } else {
+      display.print(fHumidity, 1);
+      display.print(F("%"));
+    }
+  } else {
+    int tempIndex = page - 3;
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    if (numberOfDevices > tempIndex) {
+      display.print(F("Temp "));
+      if (tempIndex < 10) display.print('0');
+      display.println(tempIndex);
+      display.setTextSize(3);
+      display.setCursor(0, 18);
+      if (isnan(fDegreesC[tempIndex])) {
+        display.print(F("--"));
+      } else {
+        display.print(fDegreesC[tempIndex], 1);
+        display.print(F("C"));
+      }
+    } else {
+      display.println(F("No temp probe"));
+    }
+  }
+#else
+  // Dense layout for larger OLEDs where several readings can remain visible at once.
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print(F("WiFi: "));
+  if (WiFi.status() == WL_CONNECTED) {
+    display.println(WiFi.localIP().toString());
+  } else {
+    display.println(F("offline"));
+  }
+  display.print(F("MQTT: "));
+  display.println(client.connected() ? F("OK") : F("Down"));
+  display.print(F("Soil: "));
+  display.println(nMoistureVal);
+  display.print(F("Hum: "));
+  if (isnan(fHumidity)) {
+    display.println(F("--"));
+  } else {
+    display.print(fHumidity, 1);
+    display.println(F("%"));
+  }
+  for (int i = 0; i < numberOfDevices && i < 2; i++) {
+    display.print(F("T"));
+    if (i < 10) display.print('0');
+    display.print(i);
+    display.print(F(": "));
+    if (isnan(fDegreesC[i])) {
+      display.println(F("--"));
+    } else {
+      display.print(fDegreesC[i], 1);
+      display.println(F(" C"));
+    }
+  }
+#endif
+
+  display.display();
+#endif
+}
+
 void buildBotName() {
   snprintf(BOTNAME, sizeof(BOTNAME), "%s%s_", BOTTYPE, gSettings.botname);
 }
@@ -261,6 +476,15 @@ void printAddress(const DeviceAddress deviceAddress) {
 float ReadSensors(int SensorNumber) {
   if (SensorNumber < 0 || SensorNumber >= numberOfDevices) return NAN;
   return sensors.getTempC(tempDeviceAddress[SensorNumber]);
+}
+
+bool isValidTemperatureReading(float tC) {
+  if (isnan(tC)) return false;
+  if (tC == DEVICE_DISCONNECTED_C) return false;
+  // DS18B20 devices commonly report 85C immediately after startup before conversion settles.
+  if (tC <= -100.0f || tC >= 125.0f) return false;
+  if (fabsf(tC - 85.0f) < 0.2f) return false;
+  return true;
 }
 
 void PrintTemperature(int Device, float DegC) {
@@ -305,6 +529,42 @@ bool connectToWiFiSTA(uint16_t timeout_ms = 15000) {
   return true;
 }
 
+void maintainWiFiConnection() {
+  static unsigned long lastReconnectAttempt = 0;
+
+  if (WiFi.getMode() == WIFI_AP) return;
+  if (strlen(gSettings.ssid) == 0) return;
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  unsigned long nowMs = millis();
+  if (nowMs - lastReconnectAttempt < 15000UL) return;
+  lastReconnectAttempt = nowMs;
+
+  Serial.println(F("WiFi lost, attempting reconnect..."));
+  showDisplayMessage("WiFi reconnect", gSettings.ssid, nullptr);
+
+  client.disconnect();
+  connectToWiFiSTA(10000);
+}
+
+void updateStatusLed(unsigned long nowMs, bool wifiConnected) {
+  // Active-low LED patterns:
+  // - Connected: short heartbeat once every 2 seconds.
+  // - Searching/reconnecting: faster blink to make Wi-Fi trouble obvious.
+  static bool ledOn = false;
+  static unsigned long lastTransition = 0;
+
+  unsigned long offMs = wifiConnected ? 1800UL : 250UL;
+  unsigned long onMs  = wifiConnected ? 80UL   : 120UL;
+  unsigned long interval = ledOn ? onMs : offMs;
+
+  if (nowMs - lastTransition < interval) return;
+
+  ledOn = !ledOn;
+  lastTransition = nowMs;
+  digitalWrite(ledPin, ledOn ? LOW : HIGH);
+}
+
 void createTelegramBotIfReady() {
   if (MsgBot) return;
   if (strlen(gSettings.botToken) == 0) return;
@@ -344,6 +604,8 @@ void ensureMqtt() {
     client.publish(statusTopic, "online", true);
   } else {
     Serial.printf("fail rc=%d\n", client.state());
+    Serial.print("MQTT server: ");
+    Serial.println(gSettings.mqttServer);
   }
 }
 
@@ -524,8 +786,8 @@ void handleCommand(const String& text) {
 }
 
 // ---------------- Captive Portal ----------------
-const char* AP_SSID = "MoistSen-Setup";
-const char* AP_PASS = "12345678"; // 8+ chars required
+const char AP_SSID[] = "MoistSen-Setup";
+const char AP_PASS[] = "12345678"; // 8+ chars required
 
 void handleConfigPage(AsyncWebServerRequest *req) {
     String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>MoistSen Setup</title></head><body>";
@@ -702,6 +964,7 @@ void startAPConfig() {
   WiFi.softAP(AP_SSID, AP_PASS);
   IP = WiFi.softAPIP();
   Serial.print("AP IP: "); Serial.println(IP);
+  showDisplayMessage("MoistSen Setup", AP_SSID, IP.toString().c_str());
 
   server.on("/", HTTP_GET, handleConfigPage);
   server.on("/config", HTTP_GET, handleConfigPage);
@@ -713,9 +976,12 @@ void startAPConfig() {
 // ---------------- Setup ----------------
 void setup() {
   pinMode(ledPin, OUTPUT);
-  digitalWrite(ledPin, LOW);
+  digitalWrite(ledPin, HIGH);
   Serial.begin(115200);
   Serial.println("Booting...");
+  bootMillis = millis();
+  initDisplay();
+  showDisplayMessage("MoistSen", "Booting...", FW_VERSION);
   loadSettings();
   buildBotName();
   applyBaseThresholds();
@@ -765,6 +1031,7 @@ void setup() {
     snprintf(startedMsg, sizeof(startedMsg), "%sstarted", BOTNAME);
     MsgBot->sendMessage(gSettings.chatId, startedMsg);
   }
+  updateDisplay();
 }
 
 // ---------------- Periodic helpers ----------------
@@ -780,13 +1047,22 @@ void maybeSendPeriodicTemps() {
 void loop() {
   if (WiFi.getMode() == WIFI_AP) {
     // Captive portal mode: just service web + OTA
+    static unsigned long lastDisplay = 0;
+    unsigned long nowAp = millis();
+    if (nowAp - lastDisplay > 2000) {
+      lastDisplay = nowAp;
+      updateDisplay();
+    }
     ElegantOTA.loop();
     delay(20);
     return;
   }
 
-  ensureMqtt();
-  client.loop();
+  maintainWiFiConnection();
+  if (WiFi.status() == WL_CONNECTED) {
+    ensureMqtt();
+    client.loop();
+  }
   ElegantOTA.loop();
 
   // --- NEW TIMERS ---
@@ -794,12 +1070,13 @@ void loop() {
   static unsigned long lastHumidity = 0;
   static unsigned long lastTemp = 0;
   static unsigned long lastTelegramPoll = 0;
-  static unsigned long lastBlink = 0;
 
   unsigned long now = millis();
 
   char topic[96];
   char payload[32];
+
+  bool wifiConnected = (WiFi.status() == WL_CONNECTED);
 
   // --- MOISTURE UPDATE ---
   if (now - lastMoisture >= (unsigned long)gSettings.moistureInterval * 1000UL) {
@@ -807,7 +1084,7 @@ void loop() {
 
     nMoistureVal = analogRead(AOUT_PIN);
 
-    if (client.connected()) {
+    if (wifiConnected && client.connected()) {
       buildMqttTopic(topic, sizeof(topic), "soil", "moisture");
       snprintf(payload, sizeof(payload), "%d", nMoistureVal);
       client.publish(topic, payload);
@@ -820,7 +1097,7 @@ void loop() {
 
     fHumidity = dht.readHumidity();
 
-    if (!isnan(fHumidity) && client.connected()) {
+    if (wifiConnected && !isnan(fHumidity) && client.connected()) {
       buildMqttTopic(topic, sizeof(topic), "env", "humidity");
       dtostrf(fHumidity, 0, 1, payload);
       client.publish(topic, payload);
@@ -830,18 +1107,28 @@ void loop() {
   // --- TEMPERATURE UPDATE ---
   if (now - lastTemp >= (unsigned long)gSettings.tempInterval * 1000UL) {
     lastTemp = now;
+    bool tempReady = (millis() - bootMillis) >= TEMP_STARTUP_SETTLE_MS;
 
     sensors.requestTemperatures();
 
     for (int i = 0; i < numberOfDevices && i < 10; i++) {
       float tC = ReadSensors(i);
-      if (isnan(tC)) continue;
+      if (!isValidTemperatureReading(tC)) {
+        if (tempReady) {
+          Serial.printf("Ignoring invalid temperature reading on probe %d: %.2f C\n", i, tC);
+        }
+        continue;
+      }
+      if (!tempReady) {
+        // Let the Dallas probes settle after boot before trusting the first conversions.
+        continue;
+      }
 
       fDegreesC[i] = tC;
       uint32_t secNow = (uint32_t)time(nullptr);
 
       // Threshold alerts with cooldown
-      if (MsgBot && strlen(gSettings.chatId) &&
+      if (wifiConnected && MsgBot && strlen(gSettings.chatId) &&
           (tC > MaxTemp[i] || tC < MinTemp[i]) &&
           (secNow - lastAlertSec[i] >= ALERT_COOLDOWN)) {
 
@@ -853,7 +1140,7 @@ void loop() {
       }
 
       // Manual single-send
-      if (MsgBot && strlen(gSettings.chatId) && SingleTempSend) {
+      if (wifiConnected && MsgBot && strlen(gSettings.chatId) && SingleTempSend) {
         MsgBot->sendMessage(
           gSettings.chatId,
           String(BOTNAME) + "TempSensor " + String(i) + " = " + String(tC, 1) + "°C"
@@ -861,7 +1148,7 @@ void loop() {
       }
 
       // MQTT temperature publish
-      if (client.connected()) {
+      if (wifiConnected && client.connected()) {
         buildMqttTopic(topic, sizeof(topic), "env", "temp", i);
         dtostrf(tC, 0, 2, payload);
         client.publish(topic, payload);
@@ -872,14 +1159,14 @@ void loop() {
       }
     }
 
-    if (SingleTempSend) {
+    if (tempReady && SingleTempSend) {
       lastWriteTime = time(nullptr);
       SingleTempSend = false;
     }
   }
 
   // --- TELEGRAM POLLING (every 5 seconds) ---
-  if (MsgBot && (now - lastTelegramPoll) > 5000) {
+  if (wifiConnected && MsgBot && (now - lastTelegramPoll) > 5000) {
     yield();
     lastTelegramPoll = now;
     int numNew = MsgBot->getUpdates(MsgBot->last_message_received + 1);
@@ -889,12 +1176,12 @@ void loop() {
     yield();
   }
 
-  // --- LED BLINK (every 2 seconds) ---
-  if (now - lastBlink > 2000) {
-    lastBlink = now;
-    digitalWrite(ledPin, HIGH);
-    delay(10);
-    digitalWrite(ledPin, LOW);
+  updateStatusLed(now, wifiConnected);
+
+  static unsigned long lastDisplay = 0;
+  if (now - lastDisplay > 2000) {
+    lastDisplay = now;
+    updateDisplay();
   }
 
   maybeSendPeriodicTemps();
