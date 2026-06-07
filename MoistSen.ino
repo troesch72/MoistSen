@@ -45,6 +45,7 @@
 // Display configuration
 // - ENABLE_OLED_DISPLAY: set to 0 to build/run without an OLED attached.
 // - OLED_LAYOUT_LARGE:   set to 1 for large rotating text on small 0.91" displays.
+// - OLED_HEIGHT_32:      set to 1 for 128x32 OLEDs, 0 for 128x64 OLEDs.
 
 #include <Arduino.h>
 #include <EEPROM.h>
@@ -55,6 +56,7 @@
 
 #define ENABLE_OLED_DISPLAY 1
 #define OLED_LAYOUT_LARGE 1
+#define OLED_HEIGHT_32 1
 
 #if defined(ESP8266)
   #include <ESP8266WiFi.h>
@@ -120,7 +122,11 @@ const unsigned long TEMP_STARTUP_SETTLE_MS = 30000UL;
 
 #if ENABLE_OLED_DISPLAY
   #define SCREEN_WIDTH 128
-  #define SCREEN_HEIGHT 64
+  #if OLED_HEIGHT_32
+    #define SCREEN_HEIGHT 32
+  #else
+    #define SCREEN_HEIGHT 64
+  #endif
   #define OLED_RESET -1
 #endif
 
@@ -331,7 +337,7 @@ void showDisplayMessage(const char* line1, const char* line2, const char* line3)
   display.setCursor(0, 0);
   if (line1) display.println(line1);
   if (line2) display.println(line2);
-  if (line3) display.println(line3);
+  if (line3 && SCREEN_HEIGHT > 32) display.println(line3);
   display.display();
 #else
   (void)line1;
@@ -352,16 +358,17 @@ void updateDisplay() {
     display.setCursor(0, 0);
     display.println(F("MoistSen Setup"));
     display.println(AP_SSID);
-    display.println(WiFi.softAPIP().toString());
+    if (SCREEN_HEIGHT > 32) {
+      display.println(WiFi.softAPIP().toString());
+    }
     display.display();
     return;
   }
 
 #if OLED_LAYOUT_LARGE
-  // Rotate through a few oversized pages so the 0.91" OLED remains readable.
+  // Rotate through a few oversized pages so the small OLED remains readable.
   static uint8_t page = 0;
-  uint8_t tempPages = (numberOfDevices > 0) ? (uint8_t)min(numberOfDevices, 2) : 1;
-  uint8_t pageCount = 3 + tempPages;
+  uint8_t pageCount = 3;
   page = (page + 1) % pageCount;
 
   display.clearDisplay();
@@ -370,47 +377,30 @@ void updateDisplay() {
   if (page == 0) {
     display.setTextSize(1);
     display.setCursor(0, 0);
+    display.println(WiFi.status() == WL_CONNECTED ? F("WiFi OK") : F("WiFi reconnect"));
     display.println(client.connected() ? F("MQTT OK") : F("MQTT DOWN"));
-    display.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String(F("WiFi offline")));
-    display.print(F("Client: "));
-    display.println(mqttTopicClientName());
+    if (SCREEN_HEIGHT > 32) {
+      display.print(F("Client: "));
+      display.println(mqttTopicClientName());
+    }
   } else if (page == 1) {
     display.setTextSize(1);
     display.setCursor(0, 0);
     display.println(F("Soil"));
     display.setTextSize(3);
-    display.setCursor(0, 18);
+    display.setCursor(0, SCREEN_HEIGHT > 32 ? 18 : 10);
     display.print(nMoistureVal);
-  } else if (page == 2) {
+  } else {
     display.setTextSize(1);
     display.setCursor(0, 0);
-    display.println(F("Humidity"));
+    display.println(F("Temp 00"));
     display.setTextSize(3);
-    display.setCursor(0, 18);
-    if (isnan(fHumidity)) {
+    display.setCursor(0, SCREEN_HEIGHT > 32 ? 18 : 10);
+    if (numberOfDevices <= 0 || isnan(fDegreesC[0])) {
       display.print(F("--"));
     } else {
-      display.print(fHumidity, 1);
-      display.print(F("%"));
-    }
-  } else {
-    int tempIndex = page - 3;
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    if (numberOfDevices > tempIndex) {
-      display.print(F("Temp "));
-      if (tempIndex < 10) display.print('0');
-      display.println(tempIndex);
-      display.setTextSize(3);
-      display.setCursor(0, 18);
-      if (isnan(fDegreesC[tempIndex])) {
-        display.print(F("--"));
-      } else {
-        display.print(fDegreesC[tempIndex], 1);
-        display.print(F("C"));
-      }
-    } else {
-      display.println(F("No temp probe"));
+      display.print(fDegreesC[0], 1);
+      display.print(F("C"));
     }
   }
 #else
